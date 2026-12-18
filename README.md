@@ -103,17 +103,36 @@ record before the process exits, await `Logger.finish()` as the last step:
 
 ```javascript
 process.on('uncaughtException', async (error) => {
+  process.exitCode = 1
   Logger.error('uncaught exception', error)
   await Logger.finish().catch(console.error)
-  process.exit(1)
+  process.exit()
 })
 ```
 
 `Logger.finish()` ends every logger the package created, context loggers
-included, and resolves once their transports have written every record; the
-`http` transport waits for each response and sends a batch that is still
-waiting. It rejects if the transports make no progress for one second. A record
-logged after `finish()` is called is written to stderr.
+included, and waits until their transports are done:
+
+| Transport | Done when |
+| ---       | ---       |
+| `console` | stdout and stderr have taken every record |
+| `file`    | the file is written and closed |
+| `http`    | every request is answered, a batch that is still waiting included |
+| `udp`     | every packet is sent; whether it arrives is not known |
+
+It rejects when records could not be written: the file failed, a request sent
+or still open during `finish()` failed, or a logger was closed meanwhile. The
+other transports finish first. A `udp` packet that could not be sent is reported
+on stderr only.
+
+There is no time limit. A destination that is alive but does not answer, or a
+console nobody reads, is waited for as long as it takes. A caller that needs a
+limit has to set it.
+
+A record logged after `finish()` is called is written to stderr.
+
+When a log file fails while the process runs, the error is printed to stderr and
+the file transport drops its records from then on. Other transports go on.
 
 ## Auditing Dependencies
 

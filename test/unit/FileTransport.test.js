@@ -2,8 +2,10 @@
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { MESSAGE } = require('triple-beam')
+const FileTransport = require('../../src/FileTransport')
 
-const loggerEvents = Object.freeze({ finish: 'finish' })
+const events = Object.freeze({ error: 'error', finish: 'finish' })
 
 describe('file transport', () => {
   let dir
@@ -28,7 +30,7 @@ describe('file transport', () => {
     const logger = createMlLogger()
     logger.info('written to file', { password: 'secret', detail: 'kept' })
     await new Promise(resolve => {
-      logger.once(loggerEvents.finish, resolve)
+      logger.once(events.finish, resolve)
       logger.end()
     })
     return fs.readFileSync(filename, 'utf8').split('\n').filter(Boolean)
@@ -49,5 +51,24 @@ describe('file transport', () => {
   test('writes formatted records for a file entry in a transport map', async () => {
     const filename = path.join(dir, 'mapped.log')
     expectFormatted(await writeThroughLogger(JSON.stringify({ combined: { transport: 'file', filename } }), filename))
+  })
+
+  test.each([
+    ['cannot be opened', () => dir, 'EISDIR'],
+    ['cannot be looked up', () => path.join(__filename, 'combined.log'), 'ENOTDIR']
+  ])('takes every record and ends with the error when its file %s', async (_name, filename, code) => {
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    jest.spyOn(fs, 'mkdirSync').mockImplementation(() => {})
+    const transport = new FileTransport({ filename: filename() })
+    const errors = []
+    transport.on(events.error, error => errors.push(error.code))
+    const write = () => new Promise(resolve => transport.write({ [MESSAGE]: 'x'.repeat(1000), message: 'lost' }, resolve))
+
+    await Promise.all(Array.from({ length: 100 }, write))
+    await write()
+    await new Promise(resolve => transport.end(resolve))
+
+    expect(errors.at(-1)).toBe(code)
+    jest.restoreAllMocks()
   })
 })

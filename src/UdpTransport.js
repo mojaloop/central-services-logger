@@ -1,9 +1,11 @@
 const udp = require('dgram')
 const stream = require('node:stream')
+const { setImmediate } = require('node:timers/promises')
+const { callbackify } = require('node:util')
 const crypto = require('crypto')
 const winston = require('winston')
 const stringify = require('safe-stable-stringify')
-const { TRANSPORT_EVENTS } = require('./lib/constants')
+const events = require('./lib/events')
 
 class UdpStream extends stream.Writable {
   constructor (config) {
@@ -12,6 +14,7 @@ class UdpStream extends stream.Writable {
     this.host = this.config.host
     this.port = this.config.port
     this.max = this.config.max
+    this.on(events.error, console.error) // ignore udp errors
     this.createSocket()
   }
 
@@ -32,8 +35,7 @@ class UdpStream extends stream.Writable {
     this.socket.unref()
     this.id = this.createId()
     this.mtu = this.config.mtu - this.id.length
-    this.socket.on('message', this.handleMessage.bind(this))
-    this.on('error', console.error) // ignore udp errors
+    this.socket.on(events.message, this.handleMessage.bind(this))
   }
 
   handleMessage (msg) {
@@ -46,41 +48,40 @@ class UdpStream extends stream.Writable {
   }
 
   _write (message, encoding, done) {
+    let record
     try {
-      message = Buffer.from(stringify(message) + '\n', encoding)
-
-      if (this.max && message && message.length > this.max) {
-        done()
-        return
-      }
-      const id = this.id.subarray()
-      const send = (start, length, cb) => {
-        this.socket.send(Buffer.concat([id, message.slice(start, start + length)]), this.port, this.host, cb)
-      }
-      const callback = err => {
-        if (err) {
-          console.error(err)
-          this.createSocket()
-        }
-        done()
-      }
-      const sendFrame = (start, length) => {
-        if (start + length >= message.length) {
-          send(start, message.length - start, callback)
-        } else {
-          send(start, length, err => {
-            if (err) {
-              callback(err)
-            } else {
-              setImmediate(() => sendFrame(start + length, length))
-            }
-          })
-        }
-      }
-      sendFrame(0, this.mtu)
+      record = Buffer.from(stringify(message) + '\n', encoding)
     } catch (error) {
-      done(error)
+      console.error(error)
+      return done()
     }
+    if (this.max && record.length > this.max) return done()
+    callbackify(() => this.sendRecord(record))(done)
+  }
+
+  async sendRecord (record) {
+    const { id, mtu } = this
+    try {
+      for (let start = 0; start < record.length; start += mtu) {
+        if (start) await setImmediate()
+        await this.sendFrame(Buffer.concat([id, record.subarray(start, start + mtu)]))
+      }
+    } catch (error) {
+      console.error(error)
+      this.createSocket()
+    }
+  }
+
+  sendFrame (frame) {
+    const { socket } = this
+    return new Promise((resolve, reject) => {
+      socket.once(events.error, reject)
+      socket.send(frame, this.port, this.host, error => {
+        socket.off(events.error, reject)
+        if (error) reject(error)
+        else resolve()
+      })
+    })
   }
 
   _destroy (error, callback) {
@@ -101,13 +102,6 @@ module.exports = class UdpTransport extends winston.transports.Stream {
         ...config
       })
     })
-  }
-
-  log (info, callback) {
-    this._stream.write(info, error => error
-      ? this.emit(TRANSPORT_EVENTS.warn, error)
-      : this.emit(TRANSPORT_EVENTS.logged, info))
-    if (callback) callback()
   }
 
   _final (callback) {

@@ -1,84 +1,72 @@
 'use strict'
 
-const fs = require('node:fs')
+const { callbackify } = require('node:util')
 const { MESSAGE } = require('triple-beam')
-const { Logger: WinstonLogger } = require('winston')
-const { TRANSPORT_EVENTS } = require('./constants')
 const textFormat = require('../textFormat')
+const events = require('./events')
+const { errorsOf } = require('./settled')
 
-const loggerEvents = Object.freeze({
-  close: 'close',
-  data: 'data',
-  finish: 'finish'
+const loggers = new Map()
+const stderrFormat = textFormat({ colorize: false })
+
+const drained = logger => new Promise(resolve => {
+  const check = () => {
+    if (logger._readableState.length > 0 && logger.transports.length > 0) return
+    logger.off(events.data, check)
+    resolve()
+  }
+  logger.on(events.data, check)
+  check()
 })
 
-const STDERR_FD = 2
-
-// Longest silence between two records a healthy transport finished while flushing 20000
-// queued records at 50m CPU, the smallest limit the Mojaloop charts set: 901 ms over 60 runs,
-// in whole 100 ms CFS periods. The deadline is the next period.
-const FINISH_STALL_MS = 1000
-
-const loggers = new Set()
-const stderrFormat = textFormat({ colorize: false })
-const endTransports = WinstonLogger.prototype._final
-
-function endTransportsWhenDrained (callback) {
-  const drained = () => this._readableState.length === 0
-  if (drained()) return endTransports.call(this, callback)
-  const onData = () => {
-    if (!drained()) return
-    this.removeListener(loggerEvents.data, onData)
-    endTransports.call(this, callback)
-  }
-  this.on(loggerEvents.data, onData)
-}
+const endTransport = transport => new Promise((resolve, reject) => {
+  if (transport._writableState.finished) return resolve()
+  transport.once(events.finish, resolve)
+  transport.once(events.error, reject)
+  transport.once(events.close, () => reject(new Error('A log transport was closed before it had written every record')))
+  transport.end()
+})
 
 const writeToStderr = (logger, info) => {
   if (!logger.isLevelEnabled(info.level)) return
   const record = logger.format.transform({ ...info }, logger.format.options)
   const formatted = record && stderrFormat.transform(record, stderrFormat.options)
-  if (formatted) fs.writeSync(STDERR_FD, `${formatted[MESSAGE]}\n`)
+  if (formatted) process.stderr.write(`${formatted[MESSAGE]}\n`)
 }
 
-const end = logger => new Promise(resolve => {
-  logger.once(loggerEvents.finish, resolve)
+const end = ([logger, failures]) => new Promise((resolve, reject) => {
+  logger.on(events.error, error => failures.add(error))
+  logger.once(events.finish, resolve)
+  logger.once(events.close, () => reject(new Error('A logger was closed before it had written every record')))
   logger.end()
 })
 
-const finish = () => new Promise((resolve, reject) => {
-  const pending = [...loggers]
-  const settle = (settleWith, value) => {
-    clearTimeout(stall)
-    settleWith(value)
-  }
-  const stall = setTimeout(
-    () => settle(reject, new Error(`log transports made no progress for ${FINISH_STALL_MS} ms`)),
-    FINISH_STALL_MS
-  )
-  const progress = () => stall.refresh()
-  pending.flatMap(logger => logger.transports).forEach(transport => {
-    transport.on(TRANSPORT_EVENTS.logged, progress)
-    transport.on(TRANSPORT_EVENTS.warn, progress)
-  })
-  Promise.all(pending.map(end)).then(() => settle(resolve), error => settle(reject, error))
-})
+const finish = async () => {
+  const ending = [...loggers]
+  const errors = await errorsOf(ending.map(end))
+  for (const [, failures] of ending) errors.push(...failures)
+  if (errors.length === 1) throw errors[0]
+  if (errors.length) throw new AggregateError(errors, [...new Set(errors.map(({ message }) => message))].join('; '))
+}
 
 const register = logger => {
+  const failures = new Set()
   const write = logger.write.bind(logger)
   logger.write = (info, ...rest) => {
     if (!logger._writableState.ending) return write(info, ...rest)
     writeToStderr(logger, info)
     return true
   }
-  logger._final = endTransportsWhenDrained
-  loggers.add(logger)
-  logger.once(loggerEvents.close, () => loggers.delete(logger))
-  logger.once(loggerEvents.finish, () => loggers.delete(logger))
+  logger._final = callbackify(async () => {
+    await drained(logger)
+    for (const error of await errorsOf(logger.transports.map(endTransport))) failures.add(error)
+  })
+  loggers.set(logger, failures)
+  logger.once(events.close, () => loggers.delete(logger))
+  logger.once(events.finish, () => loggers.delete(logger))
 }
 
 module.exports = {
-  FINISH_STALL_MS,
   finish,
   register
 }
