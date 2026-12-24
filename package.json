@@ -58,7 +58,7 @@
   "devDependencies": {
     "@opentelemetry/auto-instrumentations-node": "^0.85.0",
     "@types/node": "26.6.6",
-    "audit-ci": "^8.0.1",
+    "audit-ci": "^8.1.0",
     "jest": "^30.5.2",
     "jest-junit": "^17.0.0",
     "npm-check-updates": "23.1.1",
