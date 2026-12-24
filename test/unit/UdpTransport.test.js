@@ -150,62 +150,53 @@ describe('UdpTransport', () => {
     })
   })
 
-  test('reports a record as logged once its datagram is sent', (done) => {
-    const pendingSends = []
-    const socketSendStub = sinon.stub(dgram.Socket.prototype, 'send').callsFake((msg, port, host, callback) => {
-      pendingSends.push(callback)
-    })
-    const udpTransport = new UdpTransport()
-    const record = { message: 'sent' }
-    const logged = []
-    udpTransport.on('logged', info => logged.push(info))
+  describe('after a record that could not be sent', () => {
+    let errors
+    let sent
+    let send
 
-    udpTransport.log(record, () => {})
-
-    setImmediate(() => {
-      expect(pendingSends).toHaveLength(1)
-      expect(logged).toHaveLength(0)
-      pendingSends[0](null)
-      setImmediate(() => {
-        expect(logged).toEqual([record])
-        socketSendStub.restore()
-        done()
+    beforeEach(() => {
+      errors = jest.spyOn(console, 'error').mockImplementation(() => {})
+      sent = []
+      send = jest.spyOn(dgram.Socket.prototype, 'send').mockImplementation((msg, port, host, callback) => {
+        sent.push(JSON.parse(msg).message)
+        callback(null)
       })
     })
-  })
 
-  test('reports a record that fails to send as a warning', (done) => {
-    const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
-    const udpTransport = new UdpTransport()
-    const originalBufferFrom = Buffer.from
-    Buffer.from = () => { throw new Error('Buffer error') }
-    const logged = jest.fn()
-    udpTransport.on('logged', logged)
+    afterEach(() => jest.restoreAllMocks())
 
-    udpTransport.once('warn', error => {
-      Buffer.from = originalBufferFrom
-      expect(error.message).toBe('Buffer error')
-      expect(logged).not.toHaveBeenCalled()
-      udpTransport._stream.once('error', () => setImmediate(() => {
-        consoleErrorSpy.mockRestore()
-        done()
-      }))
+    const writeAll = (udpTransport, ...records) => {
+      records.forEach(record => udpTransport._stream.write(record))
+      return new Promise(resolve => udpTransport._stream.end(resolve))
+    }
+
+    test('should send the next ones when it cannot be serialized', async () => {
+      const failure = new Error('toJSON failed')
+      const error = await writeAll(new UdpTransport(), { toJSON () { throw failure } }, { message: 'next' })
+
+      expect(error).toBeFalsy()
+      expect(errors).toHaveBeenCalledWith(failure)
+      expect(sent).toEqual(['next'])
     })
-    udpTransport.log({ message: 'unsendable' })
-  })
 
-  test('should handle error thrown in _write catch block', (done) => {
-    const udpTransport = new UdpTransport({ id: '00112233445566778899aabbccddeeff' })
+    test('should send the next ones when its socket fails', async () => {
+      const failure = new Error('bind EMFILE')
+      send.mockImplementationOnce(function () { this.emit('error', failure) })
+      const error = await writeAll(new UdpTransport(), { message: 'lost' }, { message: 'next' })
 
-    // Force an error by making Buffer.from throw
-    const originalBufferFrom = Buffer.from
-    Buffer.from = () => { throw new Error('Buffer error') }
+      expect(error).toBeFalsy()
+      expect(errors).toHaveBeenCalledWith(failure)
+      expect(sent).toEqual(['next'])
+    })
 
-    udpTransport._stream.write({ message: 'test' }, 'utf8', (err) => {
-      expect(err).toBeInstanceOf(Error)
-      expect(err.message).toBe('Buffer error')
-      Buffer.from = originalBufferFrom
-      done()
+    test('should keep one error listener', async () => {
+      send.mockImplementation((msg, port, host, callback) => callback(new Error('Send error')))
+      const udpTransport = new UdpTransport()
+      const listeners = udpTransport._stream.listenerCount('error')
+      for (let i = 0; i < 20; i++) await new Promise(resolve => udpTransport._stream.write({ message: 'lost' }, resolve))
+
+      expect(udpTransport._stream.listenerCount('error')).toBe(listeners)
     })
   })
 })
